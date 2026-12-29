@@ -1,69 +1,133 @@
-# BCI soft glove reproduction
+# When should a BCI glove do nothing?
 
-> **Results notice.** The pseudo-online numbers below came from an earlier evaluation with three problems: latency was measured to the *start* of the deciding window (add 2.4 s for real decision time, so about 2.9 s baseline and 3.2 s gated), false triggers were scored on one pre-cue window with no debounce, and a correct trigger still counted after an earlier wrong one. The code now fixes all three. The numbers need a rerun: [open the rerun notebook in Colab](https://colab.research.google.com/github/harshitha-purama/bci-glove-idle-state/blob/main/notebooks/rerun_online_simulation.ipynb).
+A brain-controlled rehabilitation glove should move when the patient imagines moving, and stay still when they rest. This project rebuilds a motor-imagery EEG decoder from scratch, runs it continuously, and measures how often it fires by mistake, with and without a rest detector.
 
-Reproducing the EEG decoding core from a stroke rehabilitation paper out of NUS, and then pushing on it a bit further to see where it actually breaks.
+It is based on the decoder described in Cheng et al. (2020), a stroke rehabilitation study that used EEG to control a soft robotic glove.
 
-**Paper:** Cheng, N., Phua, K.S., Lai, H.S., Tam, P.K., Tang, K.Y., Cheng, K.K., Yeow, R.C.H., Ang, K.K., Guan, C., Lim, J.H. (2020). *Brain-Computer Interface-Based Soft Robotic Glove Rehabilitation for Stroke.* IEEE Transactions on Biomedical Engineering, 67(12), 3339-3351. [https://doi.org/10.1109/TBME.2020.2984003](https://doi.org/10.1109/TBME.2020.2984003)
+> **Healthy participants only.** The study's patient EEG is not public, so everything here uses BCI Competition IV dataset 2a. No patient or glove was involved.
 
-## What I understood from the paper
+## Main result
 
-Eleven chronic stroke patients went through six weeks of hand rehab therapy. One group wore an EEG cap and used a motor imagery BCI to trigger a soft robotic glove, basically the glove only assisted a grasp when the decoder thought the patient was actually trying to move their hand. The other group used the same glove but without the BCI gating it, so the device just assisted on its own schedule. They compared outcomes between the two groups over the course of the trial.
+Trained on one session and tested on a separate session from another day, for 9 participants with 144 left/right-hand trials each:
 
-The part that actually decides "is this patient trying to move their hand" is FBCSP, filter bank common spatial patterns. That's not incidental, two of the co-authors (Ang and Guan) are the people who originally built FBCSP and used it to win the BCI Competition IV back in 2008. So this paper is really asking whether hooking that decoding algorithm up to a physical glove helps stroke patients recover, not whether the algorithm itself works, since that part was already established.
+| Measure (mean across participants) | Decoder alone | With rest gate |
+|---|---|---|
+| Trials with a false trigger during rest | 84.1% | **14.6%** |
+| First trigger after the cue is correct | **78.5%** | 64.0% |
+| Correct trigger at any point after the cue | **88.1%** | 68.4% |
+| Time from cue to correct decision | **2.9 s** | 3.2 s |
 
-Obviously I can't rebuild the clinical trial. No access to stroke patients, no access to their glove hardware, no access to the actual recorded EEG since it's private patient data. What I can do is take the actual decoding pipeline, the part of the paper that is a real, well specified algorithm, and rebuild it from scratch against a public dataset to see if it holds up.
+The gate cut false triggers for all 9 participants, but it also missed more real attempts for all 9. The spread is wide: with the gate, false triggers ranged from 6% to 45% and first-trigger accuracy from 28% to 94%.
 
-## What I built
+![False triggers and detection rate for each participant, with and without the gate](results/online_simulation_comparison.png)
 
-I implemented FBCSP from scratch: a bandpass filter bank, per band common spatial pattern filters, log variance features, and mutual information based feature selection across all the bands. No existing BCI library code, just numpy and scipy for the actual filtering and eigenvalue decomposition.
+*"Detection rate" in the figure is the third row of the table: a correct trigger at any point after the cue.*
 
-Since the patient EEG isn't public, I validated the implementation on BCI Competition IV Dataset 2a, which is the same public benchmark that FBCSP was originally developed and tested against. I used the left hand vs right hand motor imagery trials as the two class stand in for "intent to move this hand," trained a classifier per subject, and ran 10 fold cross validation across all 9 subjects.
+<details>
+<summary>Results for each participant</summary>
 
-Mean accuracy came out to about 82% (GaussianNB 81.7%, LDA 81.9%, SVM 82.1%), which lines up with what the FBCSP literature reports for this dataset. More importantly, the pattern of which subjects were easy and which were hard matched the known behavior of this exact dataset: subjects 2, 4 and 6 sit well below the rest at 51 to 68%, which is a well documented property of BCI IV-2a, not something specific to my code. That match mattered more to me than the raw accuracy number, because it's evidence the spatial filtering is picking up real sensorimotor rhythm structure and not just overfitting noise.
+| Participant | False triggers, alone | False triggers, gated | First trigger correct, alone | First trigger correct, gated | Any correct trigger, alone | Any correct trigger, gated |
+|---|---|---|---|---|---|---|
+| A01 | 88% | 8% | 87% | 70% | 97% | 74% |
+| A02 | 59% | 6% | 51% | 28% | 62% | 30% |
+| A03 | 88% | 13% | 97% | 94% | 99% | 95% |
+| A04 | 85% | 8% | 69% | 58% | 83% | 67% |
+| A05 | 85% | 45% | 85% | 74% | 91% | 79% |
+| A06 | 74% | 19% | 51% | 40% | 75% | 47% |
+| A07 | 83% | 8% | 85% | 79% | 94% | 87% |
+| A08 | 95% | 16% | 93% | 71% | 99% | 74% |
+| A09 | 99% | 8% | 88% | 60% | 94% | 64% |
 
-Full per subject numbers are in `results/benchmark.csv`.
+Full values, including decision times, are in [`results/online_simulation.csv`](results/online_simulation.csv).
 
-![Accuracy by subject](results/accuracy_by_subject.png)
+</details>
 
-## Where it actually gets interesting
+## Why the plain decoder fires at rest
 
-The offline benchmark above only proves the algorithm can classify EEG that's already been cut into neat two second windows around a cue. That's not the real problem the paper had to solve. A device that assists a stroke patient's hand has to run continuously and decide, moment to moment, whether the patient is trying to move right now, including all the time they are just sitting there doing nothing.
+A left/right classifier has no way to answer "neither". Its two probabilities always add up to one, so even at rest it can look confident about one hand. Normal offline accuracy hides this, because every test trial contains imagined movement.
 
-So I built a pseudo online simulation. I trained the classifier the same way as before, then instead of feeding it pre cut trials, I slid a two second window across the raw continuous EEG, moving it forward 200ms at a time, so it makes a fresh decision five times a second. At each step it only counts as a trigger if the classifier's confidence clears 0.7 and three consecutive windows in a row agree, so a single noisy window can't fire the glove on its own. For every trial I measured whether it detected the movement correctly, how long that took, and whether it falsely triggered during the two seconds of quiet rest right before the cue even appeared.
+The gate is a second decoder, trained to separate rest from imagined movement. The glove triggers only when the gate detects imagery **and** the left/right decoder is confident.
 
-The result surprised me a bit. The plain classifier detected the correct movement 88% of the time with under half a second of latency, which sounds great. But it also falsely triggered during rest on 79% of trials. That's because a forced binary classifier has no way to output "neither," the probabilities for left hand and right hand always sum to one, so on pure rest data it just confidently picks whichever class happens to look slightly closer. The offline accuracy number never shows this because the offline evaluation never gives the model any rest data to fail on. This is a known problem in real BCI systems, usually called the idle state problem, and it only shows up once you actually simulate continuous use.
+## Method
 
-To fix it, I added a second FBCSP and LDA stage trained specifically to tell rest apart from motor imagery, using the couple of seconds right before each training cue as negative examples, and put it in front of the left/right classifier as a gate. Both stages now have to agree confidently before a trigger counts.
+**Decoder.** Filter bank common spatial patterns (FBCSP), written with NumPy and SciPy: nine 4 Hz bands from 4 to 40 Hz, spatial filters for each band, log-variance features, selection of the 4 most informative features, then linear discriminant analysis (LDA).
 
-One thing worth being precise about, since it's the kind of thing that should be checked rather than assumed: the gate is trained entirely on the training session (`0train`), using pre cue windows from that session as its rest examples. Every number reported here, including the false trigger rate, is measured on the separate test session (`1test`), recorded on a different day. So the rest windows the gate learns from and the rest windows it's judged on don't overlap, there's no leakage inflating the false trigger improvement.
+**Continuous simulation**
 
-That gate brought the false trigger rate down from 79% to about 13%, roughly a six fold drop, though it varied a lot by subject (2% to 43%). But it wasn't free: detection rate dropped from 88% to 68% (30% to 95% by subject), and latency went up from about half a second to 0.78 seconds. That's a real precision and recall tradeoff, not something I tried to hide or average away. For an assistive glove I'd actually lean toward the gated version, a false clench when the patient didn't ask for one seems worse than occasionally having to try again, but I think it's more honest to show both numbers than to just report the flattering one.
+- A 2 s window moves along the test recording in 0.2 s steps.
+- A trigger needs 3 windows in a row that agree on one hand with at least 0.7 confidence. The gate also needs at least 0.7.
+- **False trigger:** a full trigger during the 3.4 s before the cue.
+- **After the cue:** the 6 s that follow are searched for triggers.
+- **Decision time** is measured to the end of the last window needed, so the fastest possible decision is 2.4 s.
 
-Full per subject comparison is in `results/online_simulation.csv`.
+**Train/test split.** Both decoders are trained only on the first session. Every number in the main result comes from the second.
 
-![Baseline vs gated pseudo online simulation](results/online_simulation_comparison.png)
+### Offline check
 
-## What this does and doesn't prove
+In 10-fold cross-validation on the first session, left/right accuracy averages about 82% (naive Bayes 81.7%, LDA 81.9%, linear SVM 82.1%). Participants 2, 4 and 6 are the hardest, at 51% to 68%.
 
-This confirms the FBCSP decoding core is implemented correctly and behaves the way the published literature says it should, and it surfaces a real limitation (the idle state problem) that the original offline evaluation style doesn't expose. It does not validate the paper's actual clinical claims about stroke recovery outcomes, since that would need their patient data and their physical hardware, neither of which exist outside their lab.
+![Offline accuracy for each participant](results/accuracy_by_subject.png)
 
-## Repo layout
+### Correction to earlier results
 
-```
-src/bci_glove/       core implementation: data loading, filter bank, FBCSP, cross validation, pseudo online simulation
-scripts/             entry points that actually run things and save results/plots
-tests/               unit tests against synthetic signals with known structure
-results/             csv results and png plots from the runs described above
-```
+An earlier version of this README reported false triggers falling from 79% to 13%, with decisions in under a second. That evaluation had three problems:
 
-## Running it
+1. Decision time was measured to the start of the window instead of the end.
+2. False triggers were scored on a single window, without the 3-in-a-row rule.
+3. A correct trigger still counted if a wrong one came first.
+
+The numbers above fix all three. The gate's benefit held up, but real decisions take about 3 seconds.
+
+## Limitations
+
+- Results from healthy participants may not carry over to people with stroke, whose EEG can differ.
+- "Rest" is the short gap before each cue, which includes the fixation cross and warning tone. It is not the same as long, natural rest.
+- 14.6% is per 3.4 s rest period. Over minutes of real use, false triggers would add up, so this is still too many for a real device.
+- First-trigger accuracy looks only at the time after the cue. It does not count triggers that already happened during rest.
+- The rest and post-cue periods differ in length, so their rates should not be compared directly.
+- The 0.7 thresholds were fixed by hand, not tuned. A full trade-off curve has not been measured.
+- This is a simulation on recorded data, not a live system.
+
+## Run it
+
+**In the browser:** [open the notebook in Colab](https://colab.research.google.com/github/harshitha-purama/bci-glove-idle-state/blob/main/notebooks/rerun_online_simulation.ipynb) and choose **Runtime > Run all**. It reruns the continuous simulation, and first checks that the rest period stays clear of the previous trial.
+
+**Locally:**
 
 ```bash
+git clone https://github.com/harshitha-purama/bci-glove-idle-state.git
+cd bci-glove-idle-state
 pip install -r requirements.txt
-python scripts/run_benchmark.py           # downloads BCI IV-2a on first run, evaluates all 9 subjects offline
-python scripts/plot_results.py            # writes results/accuracy_by_subject.png
-python scripts/run_online_simulation.py   # baseline vs gated pseudo online simulation, all 9 subjects
-python scripts/plot_online_simulation.py  # writes results/online_simulation_comparison.png
-pytest tests/                             # unit tests on synthetic data
+python -m pytest tests
+
+python scripts/run_benchmark.py           # offline check; downloads the data on first run
+python scripts/plot_results.py
+python scripts/run_online_simulation.py   # main result
+python scripts/plot_online_simulation.py
 ```
+
+## Repository layout
+
+```
+src/bci_glove/    data loading, filter bank, FBCSP, cross-validation, continuous simulation
+scripts/          run the analyses and make the figures
+notebooks/        Colab notebook that reruns the continuous simulation
+tests/            tests on synthetic signals
+results/          result tables and figures
+```
+
+## Next steps
+
+- Test the gate on EEG from people with stroke.
+- Measure the full trade-off between false triggers and missed attempts by varying both thresholds.
+- Report false triggers per minute over longer rest periods.
+
+## References
+
+- Cheng N, Phua KS, Lai HS, et al. (2020). Brain-Computer Interface-Based Soft Robotic Glove Rehabilitation for Stroke. *IEEE Transactions on Biomedical Engineering*, 67(12), 3339-3351. [doi:10.1109/TBME.2020.2984003](https://doi.org/10.1109/TBME.2020.2984003)
+- Ang KK, Chin ZY, Zhang H, Guan C (2008). Filter Bank Common Spatial Pattern (FBCSP) in Brain-Computer Interface. *IJCNN 2008*.
+- Data: BCI Competition IV dataset 2a, loaded through [MOABB](https://github.com/NeuroTechX/moabb) as `BNCI2014_001`.
+
+## Licence
+
+Code: [MIT](LICENSE). The EEG data is not included and has its own terms.
